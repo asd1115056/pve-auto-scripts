@@ -36,6 +36,8 @@ class NASConfig:
     ping_interval: int = 5
     ssh_ready_wait: int = 30
     ssh_retry_max: int = 10
+    # Seconds to keep the NAS on after a successful sync (0 = shut down immediately)
+    post_sync_wait: int = 0
 
 
 @dataclass
@@ -112,33 +114,41 @@ def load_config(config_path: str) -> Config:
 # ==================== Notification ====================
 
 
+def format_duration(seconds: float) -> str:
+    """Format seconds as e.g. '1m 17s' or '45s'"""
+    seconds = int(round(seconds))
+    minutes, secs = divmod(seconds, 60)
+    return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
+
+
+PHASE_ICONS = {"ok": "✅", "failed": "❌", "warning": "⚠️", "skipped": "⏭️"}
+
+
 def send_discord_notification(
     webhook_url: str,
     success: bool,
     duration: float,
     error_msg: Optional[str] = None,
-    prep_time: Optional[float] = None,
-    backup_time: Optional[float] = None,
+    phases: Optional[list] = None,
 ):
-    """Send Discord webhook notification"""
+    """Send Discord webhook notification
+
+    phases: list of (name, seconds, status) tuples, shown one field per phase
+    """
     if not webhook_url:
         return
 
     color = 0x00FF00 if success else 0xFF0000  # Green or Red
-    title = "✅ Backup Successful" if success else "❌ Backup Failed"
+    title = "✅ NAS Sync Successful" if success else "❌ NAS Sync Failed"
 
-    fields = [
-        {"name": "Status", "value": "Success" if success else "Failed", "inline": True},
-        {"name": "Total", "value": f"{duration:.1f}s", "inline": True},
-    ]
-
-    # Add time breakdown if available
-    if prep_time is not None and backup_time is not None:
+    fields = []
+    for name, secs, status in phases or []:
         fields.append({
-            "name": "Time Breakdown",
-            "value": f"Preparation: {prep_time:.1f}s | Backup: {backup_time:.1f}s",
-            "inline": False
+            "name": f"{PHASE_ICONS.get(status, '')} {name}",
+            "value": format_duration(secs),
+            "inline": True,
         })
+    fields.append({"name": "Total", "value": format_duration(duration), "inline": False})
 
     if error_msg:
         fields.append(
@@ -478,8 +488,17 @@ def main():
     start_time = time.time()
     success = False
     error_msg = None
-    prep_time = None
-    backup_time = None
+    phases = []  # (name, seconds, status)
+    current = {}
+
+    def begin_phase(name):
+        current["name"], current["start"] = name, time.time()
+        logging.info(f"\n[{name}]")
+
+    def end_phase(status="ok"):
+        if current:
+            phases.append((current["name"], time.time() - current["start"], status))
+            current.clear()
 
     try:
         logging.info("=" * 60)
@@ -487,50 +506,55 @@ def main():
         logging.info(f"Execution time: {datetime.now()}")
         logging.info("=" * 60)
 
-        # Preparation phase: Wake NAS, wait online, connect SSH
-        prep_start = time.time()
-
-        # Step 1: Wake NAS
-        logging.info("\n[Step 1] Wake NAS")
+        # Phase 1: Wake NAS, wait until online, connect SSH
+        begin_phase("Wake NAS")
         if not backup.send_wol():
             raise Exception("Failed to send WOL packet")
-
-        # Step 2: Wait for NAS to be online
-        logging.info("\n[Step 2] Wait for NAS to be online")
         if not backup.wait_for_online():
             raise Exception("NAS failed to come online")
-
-        # Connect SSH
         if not backup.connect_ssh():
             raise Exception("Failed to establish SSH connection")
+        end_phase()
 
-        prep_time = time.time() - prep_start
-
-        # Backup phase: Execute Rsync
-        backup_start = time.time()
-
-        # Step 3: Execute Rsync backup
-        logging.info("\n[Step 3] Execute Rsync backup")
+        # Phase 2: Rsync
+        begin_phase("Rsync")
         if not backup.rsync_backup():
             raise Exception("Backup failed")
+        end_phase()
 
-        backup_time = time.time() - backup_start
+        # Phase 3 (optional): keep NAS on so its snapshot schedule captures this sync
+        if config.nas.post_sync_wait > 0:
+            begin_phase("Snapshot window")
+            logging.info(
+                f"Waiting {config.nas.post_sync_wait}s before shutdown "
+                "(lets the NAS snapshot schedule capture this sync)"
+            )
+            time.sleep(config.nas.post_sync_wait)
+            # The idle SSH session may have been dropped; reconnect for shutdown
+            backup.close_ssh()
+            if not backup.connect_ssh():
+                logging.warning("SSH reconnect after wait failed")
+            end_phase()
 
-        # Step 4: Shutdown NAS
-        logging.info("\n[Step 4] Shutdown NAS")
-        if not backup.shutdown_nas():
+        # Phase 4: Shutdown NAS
+        begin_phase("Shutdown NAS")
+        if backup.shutdown_nas():
+            end_phase()
+        else:
             logging.warning("Failed to shutdown NAS, please check manually")
+            end_phase("warning")
 
         # Success
         success = True
         logging.info("\n" + "=" * 60)
         logging.info("Backup process completed successfully!")
-        logging.info(f"Preparation: {prep_time:.1f}s | Backup: {backup_time:.1f}s")
+        logging.info(" | ".join(f"{n}: {format_duration(t)}" for n, t, _ in phases))
         logging.info("=" * 60)
 
     except KeyboardInterrupt:
         logging.info("\nUser interrupted execution")
         error_msg = "User interrupted"
+        end_phase("failed")
 
     except Exception as e:
         logging.error(f"\nError occurred during execution: {e}")
@@ -538,6 +562,7 @@ def main():
 
         logging.error(traceback.format_exc())
         error_msg = str(e)
+        end_phase("failed")
 
     finally:
         # Always close SSH connection
@@ -558,8 +583,7 @@ def main():
                     success=success,
                     duration=duration,
                     error_msg=error_msg,
-                    prep_time=prep_time,
-                    backup_time=backup_time,
+                    phases=phases,
                 )
 
         # Exit with appropriate code

@@ -24,6 +24,10 @@ ssh_ready_wait = 30
 # SSH connection retry attempts
 ssh_retry_max = 10
 
+# Keep the NAS on this many seconds after a successful sync so a scheduled
+# NAS snapshot (e.g. every 15 min) can capture it. 0 = shut down immediately.
+post_sync_wait = 0
+
 [backup]
 # Local backup directory (PVE backup path)
 local_dir = "/var/lib/vz/dump"
