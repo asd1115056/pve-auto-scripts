@@ -2,6 +2,13 @@
 
 Sync Proxmox VE backups to NAS with auto wake and shutdown.
 
+> **Status: retired (2026-12-14).** The author's setup no longer uses this script.
+> It was replaced by Proxmox Backup Server: a second PBS on the NAS *pulls* backups
+> from the primary PBS with a read-only token, and the NAS powers itself on and off
+> on a DSM power schedule. That gives deduplicated, incremental, verifiable backups,
+> and the PVE host no longer needs SSH or `sudo shutdown` rights on the NAS.
+> The code still works and is kept for reference.
+
 ## Quick Start
 ```bash
 # Install dependencies
